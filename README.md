@@ -1,7 +1,7 @@
 # argus-journal
 
 The `journal` module of [Argus](https://github.com/hundredeyed/argus), a tiny server for AI, built like vim. Version
-0.1.0; it works with Argus ^0.2.0 and needs [terminals](https://github.com/hundredeyed/argus-terminals).
+0.2.2; it works with Argus ^0.2.0 and needs [terminals](https://github.com/hundredeyed/argus-terminals).
 
 a record of the prompts sent to AI agents and of their answers, in Postgres. Every `terminal.send` through `terminals` is recorded before the send answers, with the terminal and its labels `agent` and `project`; a client may also post a prompt (`POST /api/journal/prompts`), and posts each answer as it gets it (`POST /api/journal/responses`, `replyTo` naming the prompt); the journal keeps the text, its size in bytes and characters, the time, the agent, the project, the terminal and any `meta`, and gives them back newest first, filtered by those, a page at a time (`GET /api/journal/entries`), or one prompt with its answers (`GET /api/journal/entries/<id>`). It also records the conversations of the ACP agents of `terminals` itself, turn by turn, and lists them as sessions (`GET /api/journal/sessions`, then `GET /api/journal/entries?session=<id>`), which stay after an agent is forgotten. It does not read answers off the screen. It needs Postgres and the `terminals` module.
 

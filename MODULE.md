@@ -1,11 +1,12 @@
 ## Purpose
 
 `journal` keeps a record of the prompts sent to AI agents and of the answers they gave. Every prompt sent through the
-`terminals` module (`terminal.send`) is recorded on its own; a client can also post prompts, and posts each answer as
-it gets it. The journal stores the text with when it happened, its size, the agent, the
-project, the terminal and any other metadata, and gives the entries back newest first, filtered, a page at a time.
-The pictures of an ACP agent's conversation are kept too, a large one made smaller: those sent with a prompt, and those
-its tool calls gave (the screenshots it took or read).
+`terminals` module (`terminal.send`) is recorded on its own, and so is the whole conversation of every ACP agent of
+`terminals` (`agent.*`): its prompts and its answers, turn by turn, with their pictures (those sent with a prompt, and
+the screenshots its tool calls took or read), a large one made smaller. A client can also post prompts, and posts the
+answers of the agents it drives through terminals. The journal stores the text with when it happened, its size, the
+agent, the project, the terminal and any other metadata, and gives the entries back newest first, filtered, a page at a
+time, or an ACP agent's conversation as a session.
 
 ## Problem
 
@@ -13,9 +14,11 @@ Whoever drives several agents (through herdr-core terminals or otherwise) loses 
 which project, and what came back. Terminal scrollback disappears, and every agent keeps its history in its own
 format, if at all. Without this module each client would keep its own log files or its own database table.
 
-The journal sees prompts that go through the Argus server: what is sent with `terminal.send` through the `terminals`
-module. It does not see text a person types into a terminal, `hc send` run outside the server, or what an agent sends
-to another agent through herdr-core directly. It does not read answers off the screen: the client posts them.
+The journal sees what goes through the Argus server: what is sent with `terminal.send` through the `terminals`
+module, and the conversations of the ACP agents `terminals` runs, prompts and answers and their pictures, which it
+reads from `terminals` (`agents.get`, `agents.image`). It does not see text a person types into a terminal, `hc send`
+run outside the server, or what an agent sends to another agent through herdr-core directly. It does not read answers
+off a terminal's screen: for an agent in a terminal, the client posts them.
 
 ## Concepts
 
@@ -34,7 +37,9 @@ to another agent through herdr-core directly. It does not read answers off the s
 - **Recorded send**: a prompt the journal took from a `terminal.send`. `content` is the `text` sent, `terminal` the
   terminal's address (`t7`, `box/t7`) even when the send named it by name, `agent` and `project` the terminal's labels
   of those names (set with `terminal.run` or `terminal.label`), and `meta` is `{ "via": "terminal.send", "turn": N }`,
-  `turn` being herdr-core's turn the text went in on.
+  `turn` being herdr-core's turn the text went in on. Its `at` (and `createdAt`) is when the journal recorded it, just
+  after herdr-core answered the send, not when the text went in: with `"wait": true` herdr-core answers when the wait
+  ends (the turn ended, or the wait ran out of time), so `at` is then.
 - **Recorded conversation**: the journal records the conversations of the ACP agents of `terminals` (`agent.*`)
   itself, each turn when it ends: the prompt (and any prompt sent into the turn while it ran) as a prompt, each of the
   agent's own answers as a response to the prompt before it. `agent` is the agent's name, `project` the last part of
@@ -57,9 +62,9 @@ to another agent through herdr-core directly. It does not read answers off the s
   kept once: the session, the index of the prompt's or tool call's entry and the picture's place in it name each one.
 - **Session**: one recorded conversation, named by the agent's id. `GET /api/journal/sessions` lists them, the latest
   first, each `{ session, agent, project, kind, cwd, startedAt, updatedAt, prompts, entries, first }` (`first`: the
-  start of its first prompt), filtered by `query` (words in any entry or in the agent's name, any case) and
-  `project`; `GET /api/journal/entries?session=<id>` gives its entries. A session stays after its agent is forgotten
-  (`agent.rm`).
+  start of its first prompt), filtered by `query` (the text, as one phrase, in any case, in any entry or in the agent's
+  name) and `project`; `GET /api/journal/entries?session=<id>` gives its entries. A session stays after its agent is
+  forgotten (`agent.rm`).
 - An entry never changes once added, and nothing deletes it: there is no edit and no delete endpoint.
 - **Prompt and responses**: a response names its prompt with `replyTo`. A prompt may have any number of responses; a
   response cannot answer another response.
@@ -202,7 +207,8 @@ curl -s -H "Authorization: Bearer $(argus token)" \
 ```
 
 The next page passes `before=41`. The filters are `kind`, `agent`, `project`, `terminal`, `replyTo` (the responses
-to one prompt), `since` (at or after) and `until` (before), all optional and combined with "and".
+to one prompt), `session` (the entries of one recorded conversation), `since` (at or after) and `until` (before), all
+optional and combined with "and".
 
 A recorded answer of an ACP agent that took a screenshot, from its session's entries:
 
@@ -293,8 +299,9 @@ none of that id.
 
 Every `Entry` these give has its `images`. All six use Postgres.
 
-The module also listens to `terminals`: through its `onCall()`, for the sends it records, and through
-`agents.subscribe()` and `agents.image()`, for the agents' conversations and their pictures; it adds nothing else to the API for that.
+The module also uses `terminals`: its `onCall()`, for the sends it records, with `call('terminal.get')` for the
+terminal's address and labels; and `agents.subscribe()`, `agents.found()`, `agents.list()`, `agents.get()` and
+`agents.image()`, for the agents' conversations and their pictures. It adds nothing else to the API for that.
 
 ## Events
 
@@ -317,9 +324,9 @@ at once do not race):
 - Indexes on `(at desc, id desc)`, `reply_to`, `(agent, at desc)`, `(project, at desc)` and
   `(meta->>'session', id)`; on `journal.images (entry_id, id)`.
 
-Entries and pictures outlive restarts. A picture takes up to about 1 MiB (more only when it could not be made
-smaller), so a session with many screenshots grows the database by megabytes. The module never deletes anything; to clear the journal, drop the schema `journal` and
-restart.
+Entries and pictures outlive restarts. A picture takes up to about 1 MiB (more when even WebP at quality 55 does not
+fit, or when it could not be made smaller), so a session with many screenshots grows the database by megabytes. The
+module never deletes anything; to clear the journal, drop the schema `journal` and restart.
 
 ## Failure modes
 
@@ -351,12 +358,14 @@ restart.
 
 ## Security
 
-The module reaches its own schema in Postgres, and herdr-core only through `terminals`, with `terminal.get` (read only). Whoever holds the access token can read every prompt
+The module reaches its own schema in Postgres, and herdr-core only through `terminals`, read only: `terminal.get` for
+each recorded send, and the whole conversation and pictures of every ACP agent (`agents.list`, `agents.found`,
+`agents.get`, `agents.image`), which it copies into its tables. Whoever holds the access token can read every prompt
 and answer ever recorded, and add entries with any `at`, `agent` or `project`: the journal trusts what it is told.
 Prompts often carry secrets pasted into them; they are stored as sent, unencrypted, so the database deserves the same
 care as the prompts. The same holds for the pictures: a screenshot shows whatever was on the screen. `sharp` (libvips,
-native code) decodes a picture over 1 MiB; the pictures come from agents' conversations (a prompt's
-pictures from whoever sent it through `terminals`), not from callers of the journal's routes.
+native code) reads the header of every picture and decodes those over 1 MiB; the pictures come from agents'
+conversations (a prompt's pictures from whoever sent it through `terminals`), not from callers of the journal's routes.
 
 ## Not for
 

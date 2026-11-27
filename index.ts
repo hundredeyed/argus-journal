@@ -1,7 +1,8 @@
-// The journal: prompts sent to AI agents and the answers they gave, kept in Postgres. A client records each prompt as
-// it sends it and each answer as it gets it; the journal keeps when, how big, what, and who for which project, and
-// gives them back, filtered and newest first. The pictures of an ACP agent's conversation are kept too: those sent with
-// a prompt with the prompt, those its tool calls gave (screenshots) with the answer that follows them.
+// The journal: prompts sent to AI agents and the answers they gave, kept in Postgres. It records every terminal.send of
+// the terminals module and every ACP agent's conversation itself; a client may post other prompts, and the answers of
+// the agents it drives in terminals. The journal keeps when, how big, what, and who for which project, and gives them
+// back, filtered and newest first. The pictures of an ACP agent's conversation are kept too: those sent with a prompt
+// with the prompt, those its tool calls gave (screenshots) with the answer that follows them.
 import { Type, type Static } from '@fastify/type-provider-typebox'
 import type { ArgusModule } from 'argus'
 
@@ -196,7 +197,11 @@ const Session = Type.Object(
 const SessionQuery = Type.Object(
   {
     query: Type.Optional(
-      Type.String({ minLength: 1, maxLength: 200, description: 'Only sessions with these words, in any case.' }),
+      Type.String({
+        minLength: 1,
+        maxLength: 200,
+        description: 'Only sessions with this text, as one phrase, in any case, in an entry or the agent name.',
+      }),
     ),
     project: Type.Optional(Type.String({ minLength: 1, maxLength: 200 })),
     limit: Type.Integer({ minimum: 1, maximum: MAX_PAGE, default: 100, description: 'How many, at most.' }),
@@ -593,7 +598,7 @@ const journal: ArgusModule<JournalApi> = async (app) => {
     }
     let having = ''
     if (query.query !== undefined) {
-      // The words as they are, not as a pattern.
+      // The text as one phrase, as it is, not as a pattern.
       values.push(`%${query.query.replaceAll(/[\\%_]/g, (c) => `\\${c}`)}%`)
       having = `having bool_or(content ilike $${String(values.length)} or agent ilike $${String(values.length)})`
     }
