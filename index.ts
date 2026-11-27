@@ -1,8 +1,11 @@
 // The journal: prompts sent to AI agents and the answers they gave, kept in Postgres. A client records each prompt as
 // it sends it and each answer as it gets it; the journal keeps when, how big, what, and who for which project, and
-// gives them back, filtered and newest first.
+// gives them back, filtered and newest first. The pictures an ACP agent's tool calls gave (screenshots) are kept with
+// the answer that follows them.
 import { Type, type Static } from '@fastify/type-provider-typebox'
 import type { ArgusModule } from 'argus'
+
+import { LIMIT, shrink } from './pictures.ts'
 
 const MAX_CONTENT = 1_000_000 // characters; the server's 1 MiB body limit comes first for most text
 const MAX_PAGE = 500
@@ -60,7 +63,35 @@ const entryExample = {
   terminal: 't7',
   replyTo: null,
   meta: {},
+  images: [],
 }
+
+const imageExample = {
+  id: 7,
+  mimeType: 'image/webp',
+  bytes: 412_806,
+  width: 2560,
+  height: 1600,
+  originalMimeType: 'image/png',
+  originalBytes: 3_301_442,
+}
+
+const ImageInfo = Type.Object(
+  {
+    id: Type.Integer({ description: 'Its id: GET /api/journal/images/<id> gives the picture.' }),
+    mimeType: Type.String({ description: 'Its type as stored.' }),
+    bytes: Type.Integer({ description: 'Its size as stored.' }),
+    width: Type.Union([Type.Integer(), Type.Null()], { description: 'In pixels; null when it could not be read.' }),
+    height: Type.Union([Type.Integer(), Type.Null()]),
+    originalMimeType: Type.String({ description: 'Its type as the agent gave it.' }),
+    originalBytes: Type.Integer({
+      description: `Its size as the agent gave it; larger than bytes when it was made smaller (it was over ${String(LIMIT)} bytes).`,
+    }),
+  },
+  { examples: [imageExample] },
+)
+
+type ImageInfo = Static<typeof ImageInfo>
 
 const Entry = Type.Object(
   {
@@ -76,8 +107,11 @@ const Entry = Type.Object(
     terminal: Type.Union([Type.String(), Type.Null()]),
     replyTo: Type.Union([Type.Integer(), Type.Null()], { description: 'For a response: the prompt it answers.' }),
     meta: Type.Record(Type.String(), Type.Unknown()),
+    images: Type.Array(ImageInfo, {
+      description: "The pictures kept with it (an ACP agent's screenshots), in the order they came.",
+    }),
   },
-  { examples: [entryExample] },
+  { examples: [{ ...entryExample, images: [imageExample] }] },
 )
 
 export type Entry = Static<typeof Entry>
@@ -185,6 +219,8 @@ export interface JournalApi {
   // The conversations with ACP agents the journal recorded, the latest first.
   sessions(query?: Partial<Static<typeof SessionQuery>>): Promise<Session[]>
   get(id: number): Promise<(Entry & { responses?: Entry[] }) | null>
+  // A picture kept with an entry, as stored; null when there is none of that id.
+  image(id: number): Promise<{ mimeType: string; data: Buffer } | null>
 }
 
 declare module 'argus' {
@@ -209,7 +245,7 @@ interface Row {
   meta: Record<string, unknown>
 }
 
-const toEntry = (row: Row): Entry => ({
+const toEntry = (row: Row, images: ImageInfo[] = []): Entry => ({
   id: Number(row.id),
   kind: row.kind,
   at: row.at.toISOString(),
@@ -222,6 +258,31 @@ const toEntry = (row: Row): Entry => ({
   terminal: row.terminal,
   replyTo: row.reply_to === null ? null : Number(row.reply_to),
   meta: row.meta,
+  images,
+})
+
+// A picture's row without its bytes.
+interface ImageRow {
+  id: string
+  entry_id: string
+  mime_type: string
+  size_bytes: number
+  width: number | null
+  height: number | null
+  original_mime_type: string
+  original_bytes: number
+}
+
+const IMAGE_COLUMNS = 'id, entry_id, mime_type, size_bytes, width, height, original_mime_type, original_bytes'
+
+const toImage = (row: ImageRow): ImageInfo => ({
+  id: Number(row.id),
+  mimeType: row.mime_type,
+  bytes: row.size_bytes,
+  width: row.width,
+  height: row.height,
+  originalMimeType: row.original_mime_type,
+  originalBytes: row.original_bytes,
 })
 
 class JournalError extends Error {
@@ -274,7 +335,42 @@ const journal: ArgusModule<JournalApi> = async (app) => {
     await client.query('create index if not exists entries_agent on journal.entries (agent, at desc)')
     await client.query('create index if not exists entries_project on journal.entries (project, at desc)')
     await client.query("create index if not exists entries_session on journal.entries ((meta->>'session'), id)")
+    // The pictures: the session, the index of the tool call's entry and n say where one came from, and keep it from
+    // being stored twice.
+    await client.query(`create table if not exists journal.images (
+      id bigserial primary key,
+      entry_id bigint not null references journal.entries (id) on delete cascade,
+      session text,
+      entry_index integer,
+      n integer,
+      created_at timestamptz not null default now(),
+      mime_type text not null,
+      size_bytes integer not null,
+      width integer,
+      height integer,
+      original_mime_type text not null,
+      original_bytes integer not null,
+      data bytea not null,
+      unique (session, entry_index, n)
+    )`)
+    await client.query('create index if not exists images_entry on journal.images (entry_id, id)')
   })
+
+  // The entries with their pictures (not the pictures' bytes).
+  const withImages = async (rows: Row[]): Promise<Entry[]> => {
+    if (rows.length === 0) return []
+    const { rows: images } = await app.pg.query<ImageRow>(
+      `select ${IMAGE_COLUMNS} from journal.images where entry_id = any($1::bigint[]) order by entry_id, id`,
+      [rows.map((row) => row.id)],
+    )
+    const of = new Map<string, ImageInfo[]>()
+    for (const image of images) {
+      const list = of.get(image.entry_id)
+      if (list === undefined) of.set(image.entry_id, [toImage(image)])
+      else list.push(toImage(image))
+    }
+    return rows.map((row) => toEntry(row, of.get(row.id)))
+  }
 
   const insert = async (kind: Row['kind'], input: Static<typeof NewResponse>): Promise<Entry> => {
     if (input.replyTo !== undefined) {
@@ -378,17 +474,80 @@ const journal: ArgusModule<JournalApi> = async (app) => {
       cwd: agent.cwd,
       ...(agent.on !== undefined && { on: agent.on }),
     })
+    const stored = await app.pg.query<{ index: number; n: number }>(
+      'select entry_index as index, n from journal.images where session = $1',
+      [id],
+    )
+    const kept = new Set(stored.rows.map((row) => `${String(row.index)}/${String(row.n)}`))
+    // The pictures of tool calls (a subagent's too) wait for the answer that follows them; one that no answer follows
+    // goes with the last answer before it, or with the prompt when the agent did not answer in words.
     let prompt: number | undefined
+    let answer: number | undefined
+    let waiting: { index: number; n: number }[] = []
+    const keep = async (entryId: number | undefined) => {
+      for (const { index, n } of waiting) if (entryId !== undefined) await storeImage(id, entryId, index, n)
+      waiting = []
+    }
     for (const [index, entry] of entries.slice(0, ended).entries()) {
       const had = recorded.get(index)
       if (entry.kind === 'user') {
+        await keep(answer ?? prompt)
+        answer = undefined
         const attached = (entry.images?.length ?? 0) + (entry.files?.length ?? 0)
         const content = entry.text === '' ? `[${String(attached)} attached]` : entry.text
         prompt = had ?? (await insert('prompt', { content, ...labels, meta: meta(index) })).id
-      } else if (entry.kind === 'agent' && entry.parent === undefined && entry.text !== '' && had === undefined) {
-        await insert('response', { content: entry.text, replyTo: prompt, ...labels, meta: meta(index) })
+      } else if (entry.kind === 'agent' && entry.parent === undefined && entry.text !== '') {
+        answer =
+          had ?? (await insert('response', { content: entry.text, replyTo: prompt, ...labels, meta: meta(index) })).id
+        await keep(answer)
+      } else if (entry.kind === 'tool') {
+        for (const n of (entry.images ?? []).keys())
+          if (!kept.has(`${String(index)}/${String(n)}`)) waiting.push({ index, n })
+      } else if (entry.kind === 'turn') {
+        await keep(answer ?? prompt)
+        answer = undefined
       }
     }
+    await keep(answer ?? prompt)
+  }
+
+  // One picture of a tool call, from terminals, made smaller when it is large, kept with the entry entryId. One that
+  // terminals no longer has is skipped.
+  const storeImage = async (session: string, entryId: number, index: number, n: number) => {
+    let given: { mimeType: string; data: string }
+    try {
+      given = await terminals.agents.image(session, index, n)
+    } catch (err) {
+      app.log.warn({ err, agent: session, index, image: n }, 'a picture of a tool call could not be had')
+      return
+    }
+    const original = Buffer.from(given.data, 'base64')
+    const picture = await shrink(given.mimeType, original)
+    if (picture.failed !== undefined) {
+      app.log.warn(
+        { err: picture.failed, agent: session, index, image: n },
+        'a picture is kept as it came, not smaller',
+      )
+    }
+    await app.pg.query(
+      `insert into journal.images (entry_id, session, entry_index, n, mime_type, size_bytes, width, height,
+                                   original_mime_type, original_bytes, data)
+       values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+       on conflict (session, entry_index, n) do nothing`,
+      [
+        entryId,
+        session,
+        index,
+        n,
+        picture.mimeType,
+        picture.data.length,
+        picture.width,
+        picture.height,
+        given.mimeType,
+        original.length,
+        picture.data,
+      ],
+    )
   }
   // One agent's recordings run one after another, so that two of them never record the same entry.
   const recording = new Map<string, Promise<void>>()
@@ -496,21 +655,29 @@ const journal: ArgusModule<JournalApi> = async (app) => {
        order by id desc limit $${String(values.length)}`,
       values,
     )
-    const entries = rows.slice(0, limit).map(toEntry)
+    const entries = await withImages(rows.slice(0, limit))
     const last = entries.at(-1)
     return { entries, next: rows.length > limit && last !== undefined ? last.id : null }
   }
 
   const get = async (id: number) => {
     const { rows } = await app.pg.query<Row>(`select ${COLUMNS} from journal.entries where id = $1`, [id])
-    const [row] = rows
-    if (row === undefined) return null
-    const entry = toEntry(row)
+    const [entry] = await withImages(rows)
+    if (entry === undefined) return null
     if (entry.kind !== 'prompt') return entry
     const answers = await app.pg.query<Row>(`select ${COLUMNS} from journal.entries where reply_to = $1 order by id`, [
       id,
     ])
-    return { ...entry, responses: answers.rows.map(toEntry) }
+    return { ...entry, responses: await withImages(answers.rows) }
+  }
+
+  const image = async (id: number) => {
+    const { rows } = await app.pg.query<{ mime_type: string; data: Buffer }>(
+      'select mime_type, data from journal.images where id = $1',
+      [id],
+    )
+    const [row] = rows
+    return row === undefined ? null : { mimeType: row.mime_type, data: row.data }
   }
 
   // POST /api/journal/prompts
@@ -603,12 +770,46 @@ const journal: ArgusModule<JournalApi> = async (app) => {
     },
   )
 
+  // GET /api/journal/images/:id
+  app.get(
+    '/images/:id',
+    {
+      schema: {
+        description:
+          "A picture kept with an entry (an entry's images name them): its bytes, with its type as Content-Type. A picture never changes, so it may be cached for good.",
+        params: Id,
+        response: {
+          200: Type.Unsafe<Buffer>({
+            type: 'string',
+            format: 'binary',
+            description: 'The picture itself, not JSON: its bytes, with its type as Content-Type.',
+            examples: ['<the bytes of a WebP or PNG file>'],
+          }),
+          404: NotFound,
+        },
+      },
+    },
+    async (request, reply) => {
+      const found = await image(request.params.id)
+      if (found === null) {
+        return reply
+          .code(404)
+          .send(refusal(new JournalError(404, 'JOURNAL_NOT_FOUND', `no journal image ${String(request.params.id)}`)))
+      }
+      return reply
+        .header('content-type', found.mimeType)
+        .header('cache-control', 'private, max-age=31536000, immutable')
+        .send(found.data)
+    },
+  )
+
   return {
     addPrompt: (prompt) => insert('prompt', prompt),
     addResponse: (response) => insert('response', response),
     list,
     sessions,
     get,
+    image,
   }
 }
 

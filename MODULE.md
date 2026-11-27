@@ -4,6 +4,8 @@
 `terminals` module (`terminal.send`) is recorded on its own; a client can also post prompts, and posts each answer as
 it gets it. The journal stores the text with when it happened, its size, the agent, the
 project, the terminal and any other metadata, and gives the entries back newest first, filtered, a page at a time.
+The pictures an ACP agent's tool calls gave (the screenshots it took or read) are kept with its answers, a large one
+made smaller.
 
 ## Problem
 
@@ -28,6 +30,7 @@ to another agent through herdr-core directly. It does not read answers off the s
   - `agent`, `project`, `terminal`: labels, 1 to 200 characters each, or `null`.
   - `replyTo`: for a response, the `id` of the prompt it answers, or `null`.
   - `meta`: any other JSON object, `{}` when none was given.
+  - `images`: the pictures kept with it, in the order they came; `[]` for most entries.
 - **Recorded send**: a prompt the journal took from a `terminal.send`. `content` is the `text` sent, `terminal` the
   terminal's address (`t7`, `box/t7`) even when the send named it by name, `agent` and `project` the terminal's labels
   of those names (set with `terminal.run` or `terminal.label`), and `meta` is `{ "via": "terminal.send", "turn": N }`,
@@ -37,9 +40,20 @@ to another agent through herdr-core directly. It does not read answers off the s
   agent's own answers as a response to the prompt before it. `agent` is the agent's name, `project` the last part of
   its folder, `terminal` its terminal, and `meta` is `{ "via": "agent", "session": <the agent's id>, "index": <the
   entry's index in the conversation>, "kind": "claude", "cwd": ..., "on": <its machine, when not here> }`. Tool calls
-  and subagents' words are not recorded; a prompt of pictures alone is recorded as `[2 attached]`. A turn still on is
+  and subagents' words are not recorded, but their pictures are (see **Picture**); a prompt of pictures alone is
+  recorded as `[2 attached]`, and the pictures a person attached to a prompt are not kept. A turn still on is
   recorded when it ends. Conversations already there when the journal starts (agents herdr-core kept) are recorded
   then; `session` and `index` keep an entry from being recorded twice.
+- **Picture**: a picture a tool call of a recorded conversation gave (a screenshot the agent took or read, a subagent's
+  too), fetched from `terminals` (`agents.image`) when the turn is recorded. It is kept with the agent's answer that
+  follows the tool call in the same turn; when no answer follows, with the last answer before it; when the agent did
+  not answer in words, with the turn's prompt. An entry's `images` describe its pictures, each
+  `{ id, mimeType, bytes, width, height, originalMimeType, originalBytes }`; `GET /api/journal/images/<id>` gives one.
+  A picture of at most 1 MiB (1,048,576 bytes) is kept as it came. A larger one is scaled down to at most 2560 pixels
+  on its longest side and stored as WebP at quality 85, else 70, else 55, the first that fits in 1 MiB (the last one
+  when none does); `originalMimeType` and `originalBytes` say what it was. This loses detail: fine text in a large
+  screenshot may blur. A picture that cannot be read, or that would not get smaller, is kept as it came. Pictures are
+  kept once: the session, the tool call's index and the picture's place in it name each one.
 - **Session**: one recorded conversation, named by the agent's id. `GET /api/journal/sessions` lists them, the latest
   first, each `{ session, agent, project, kind, cwd, startedAt, updatedAt, prompts, entries, first }` (`first`: the
   start of its first prompt), filtered by `query` (words in any entry or in the agent's name, any case) and
@@ -97,7 +111,8 @@ curl -s -H "Authorization: Bearer $(argus token)" \
       "project": "argus",
       "terminal": "t7",
       "replyTo": null,
-      "meta": { "via": "terminal.send", "turn": 12 }
+      "meta": { "via": "terminal.send", "turn": 12 },
+      "images": []
     }
   ],
   "next": 41
@@ -125,7 +140,8 @@ curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: appl
   "project": "argus",
   "terminal": "t7",
   "replyTo": null,
-  "meta": { "model": "claude-opus-5-5" }
+  "meta": { "model": "claude-opus-5-5" },
+  "images": []
 }
 ```
 
@@ -150,7 +166,8 @@ curl -s -X POST -H "Authorization: Bearer $(argus token)" -H 'content-type: appl
   "project": "argus",
   "terminal": null,
   "replyTo": 41,
-  "meta": {}
+  "meta": {},
+  "images": []
 }
 ```
 
@@ -186,7 +203,45 @@ curl -s -H "Authorization: Bearer $(argus token)" \
 The next page passes `before=41`. The filters are `kind`, `agent`, `project`, `terminal`, `replyTo` (the responses
 to one prompt), `since` (at or after) and `until` (before), all optional and combined with "and".
 
-From another module, with `"argus": { "needs": { "modules": { "journal": "^0.1.0" } } }` in its `package.json`:
+A recorded answer of an ACP agent that took a screenshot, from its session's entries:
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" 'http://127.0.0.1:7700/api/journal/entries?session=a1b2c3d4&limit=1'
+```
+
+```json
+{
+  "entries": [
+    {
+      "id": 57,
+      "kind": "response",
+      "content": "The form is there; the Save button is disabled.",
+      "replyTo": 56,
+      "meta": { "via": "agent", "session": "a1b2c3d4", "index": 9, "kind": "claude", "cwd": "/home/me/argus" },
+      "images": [
+        {
+          "id": 7,
+          "mimeType": "image/webp",
+          "bytes": 412806,
+          "width": 2560,
+          "height": 1600,
+          "originalMimeType": "image/png",
+          "originalBytes": 3301442
+        }
+      ]
+    }
+  ],
+  "next": 57
+}
+```
+
+(Other fields left out.) The picture itself, as stored, with its type as `Content-Type`:
+
+```sh
+curl -s -H "Authorization: Bearer $(argus token)" -o shot.webp http://127.0.0.1:7700/api/journal/images/7
+```
+
+From another module, with `"argus": { "needs": { "modules": { "journal": "^0.2.0" } } }` in its `package.json`:
 
 ```ts
 const { journal } = app.modules
@@ -228,10 +283,17 @@ sessions(query?: { query?: string; project?: string; limit?: number }): Promise<
 
 What `GET /api/journal/sessions` answers in `sessions`. `limit` defaults to 100 and is cut to 500.
 
-All five use Postgres.
+```ts
+image(id: number): Promise<{ mimeType: string; data: Buffer } | null>
+```
+
+A picture kept with an entry, its bytes as stored, as `GET /api/journal/images/:id` gives it; `null` when there is
+none of that id.
+
+Every `Entry` these give has its `images`. All six use Postgres.
 
 The module also listens to `terminals`: through its `onCall()`, for the sends it records, and through
-`agents.subscribe()`, for the agents' conversations; it adds nothing else to the API for that.
+`agents.subscribe()` and `agents.image()`, for the agents' conversations and their pictures; it adds nothing else to the API for that.
 
 ## Events
 
@@ -248,10 +310,14 @@ at once do not race):
 
 - `journal.entries`: `id` (bigserial), `kind`, `at`, `created_at`, `size_bytes`, `size_chars`, `content`, `agent`,
   `project`, `terminal`, `reply_to` (references `journal.entries (id)`), `meta` (jsonb).
+- `journal.images`: `id` (bigserial), `entry_id` (references `journal.entries (id)`, on delete cascade), `session`,
+  `entry_index` and `n` (where the picture came from; unique together), `created_at`, `mime_type`, `size_bytes`,
+  `width`, `height`, `original_mime_type`, `original_bytes`, `data` (bytea).
 - Indexes on `(at desc, id desc)`, `reply_to`, `(agent, at desc)`, `(project, at desc)` and
-  `(meta->>'session', id)`.
+  `(meta->>'session', id)`; on `journal.images (entry_id, id)`.
 
-Entries outlive restarts. The module never deletes anything; to clear the journal, drop the schema `journal` and
+Entries and pictures outlive restarts. A picture takes up to about 1 MiB (more only when it could not be made
+smaller), so a session with many screenshots grows the database by megabytes. The module never deletes anything; to clear the journal, drop the schema `journal` and
 restart.
 
 ## Failure modes
@@ -271,7 +337,14 @@ restart.
   `until` that is not an ISO 8601 date-time, a `limit` over 500. Fields the schema does not name are dropped, not
   refused.
 - `replyTo` naming no entry: 404 `JOURNAL_NOT_FOUND`; naming a response: 400 `JOURNAL_NOT_A_PROMPT`.
-- `GET /api/journal/entries/:id` with no such entry: 404 `JOURNAL_NOT_FOUND`.
+- `GET /api/journal/entries/:id` with no such entry, `GET /api/journal/images/:id` with no such picture: 404
+  `JOURNAL_NOT_FOUND`.
+- A picture `terminals` no longer has (its agent was forgotten before the turn was recorded) is skipped and logged as
+  `a picture of a tool call could not be had`. One `sharp` cannot read is kept as it came and logged as `a picture is
+  kept as it came, not smaller`. A picture that could not be stored (Postgres lost) stops the recording of that turn,
+  logged as `an agent's conversation could not be recorded`; the next turn's recording tries it again.
+- Making a large picture smaller takes some CPU time (libvips, off the main thread) while the turn is recorded; the
+  agent and the server's requests do not wait for it.
 - Limits: `content` up to 1,000,000 characters, but the server's request body limit (1 MiB) comes first; `meta` is
   not limited beyond that.
 
@@ -280,7 +353,9 @@ restart.
 The module reaches its own schema in Postgres, and herdr-core only through `terminals`, with `terminal.get` (read only). Whoever holds the access token can read every prompt
 and answer ever recorded, and add entries with any `at`, `agent` or `project`: the journal trusts what it is told.
 Prompts often carry secrets pasted into them; they are stored as sent, unencrypted, so the database deserves the same
-care as the prompts.
+care as the prompts. The same holds for the pictures: a screenshot shows whatever was on the screen. `sharp` (libvips,
+native code) decodes a picture over 1 MiB; the pictures come from agents' tool calls, not from callers of the
+journal's routes.
 
 ## Not for
 

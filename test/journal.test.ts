@@ -7,12 +7,14 @@ import path from 'node:path'
 import { test, afterEach } from 'node:test'
 
 import type { FastifyInstance } from 'fastify'
+import sharp from 'sharp'
 
 import type { Config } from '../../../src/config.ts'
 import { buildServer } from '../../../src/server.ts'
 import { TOKEN, auth, get, needStores, status, testConfig, withStores } from '../../../test/helpers.ts'
 import { fakeHc } from '../../terminals/test/fake-hc.ts'
 import type { FakeHc } from '../../terminals/test/fake-hc.ts'
+import { LIMIT, shrink } from '../pictures.ts'
 
 let apps: FastifyInstance[] = []
 let fakes: FakeHc[] = []
@@ -225,7 +227,14 @@ test(
 const lines = (messages: object[]) => messages.map((m) => `${JSON.stringify(m)}\n`).join('')
 
 // A finished ACP agent, as herdr-core keeps it: a terminal with the agents' labels, and its two files.
-function finishedAgent(fake: FakeHc, id: string, turns: { prompt: string; answers: string[]; open?: boolean }[]): void {
+// A turn's calls are tool calls that give pictures (base64), each after the answer of index `after` (-1: before them).
+interface Turn {
+  prompt: string
+  answers: string[]
+  open?: boolean
+  calls?: { after: number; pictures: string[] }[]
+}
+function finishedAgent(fake: FakeHc, id: string, turns: Turn[]): void {
   const dir = fs.mkdtempSync(path.join(TMP, 'journal-agent-'))
   const sent: object[] = [
     { jsonrpc: '2.0', id: 'r.1', method: 'initialize', params: {} },
@@ -243,6 +252,23 @@ function finishedAgent(fake: FakeHc, id: string, turns: { prompt: string; answer
       method: 'session/prompt',
       params: { sessionId: 's1', prompt: [{ type: 'text', text: turn.prompt }] },
     })
+    const calls = (after: number) => {
+      for (const [c, call] of (turn.calls ?? []).filter((one) => one.after === after).entries()) {
+        const content = call.pictures.map((data) => ({
+          type: 'content',
+          content: { type: 'image', mimeType: 'image/png', data },
+        }))
+        const update = {
+          sessionUpdate: 'tool_call',
+          toolCallId: `shot${String(n)}${String(after)}${String(c)}`,
+          title: 'screenshot',
+          status: 'completed',
+          content,
+        }
+        got.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update } })
+      }
+    }
+    calls(-1)
     for (const [k, answer] of turn.answers.entries()) {
       const update = { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text: answer } }
       got.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update } })
@@ -256,6 +282,7 @@ function finishedAgent(fake: FakeHc, id: string, turns: { prompt: string; answer
         }
         got.push({ jsonrpc: '2.0', method: 'session/update', params: { sessionId: 's1', update: call } })
       }
+      calls(k)
     }
     if (turn.open !== true) got.push({ jsonrpc: '2.0', id: request, result: { stopReason: 'end_turn' } })
   }
@@ -338,3 +365,154 @@ test(
     await again.pg.query("delete from journal.entries where meta->>'session' = $1", [id])
   },
 )
+
+// The entries of a session as the journal gives them, oldest first.
+const sessionEntries = async (app: FastifyInstance, id: string) =>
+  (await get(app, `/api/journal/entries?session=${id}&limit=50`)).json().entries.toReversed() as {
+    id: number
+    kind: string
+    content: string
+    images: {
+      id: number
+      mimeType: string
+      bytes: number
+      width: number | null
+      height: number | null
+      originalMimeType: string
+      originalBytes: number
+    }[]
+  }[]
+
+test(
+  "journal keeps the pictures of an ACP agent's tool calls with the answer after them, a large one made smaller",
+  needStores,
+  async () => {
+    fs.mkdirSync(TMP, { recursive: true })
+    const fake = await fakeHc(path.join(fs.mkdtempSync(path.join(TMP, 'hc-')), 'hc.sock'))
+    fakes.push(fake)
+    const id = `a${crypto.randomUUID().slice(0, 8)}`
+    const small = await sharp({ create: { width: 40, height: 30, channels: 3, background: '#3366cc' } })
+      .png()
+      .toBuffer()
+    // Noise does not compress: a PNG of several megabytes, as a Retina screenshot is.
+    const large = await sharp({
+      create: {
+        width: 3000,
+        height: 1200,
+        channels: 3,
+        background: '#808080',
+        noise: { type: 'gaussian', mean: 128, sigma: 40 },
+      },
+    })
+      .png()
+      .toBuffer()
+    assert.ok(large.length > LIMIT)
+    finishedAgent(fake, id, [
+      {
+        prompt: 'Look at the page.',
+        answers: ['I see a form.', 'Done.'],
+        calls: [
+          { after: -1, pictures: [small.toString('base64')] },
+          { after: 1, pictures: [large.toString('base64')] },
+        ],
+      },
+      { prompt: 'Once more, quietly.', answers: [], calls: [{ after: -1, pictures: [small.toString('base64')] }] },
+    ])
+    const app = await start(fake.socket)
+    const ready = async () => {
+      const entries = await sessionEntries(app, id)
+      return entries.reduce((sum, e) => sum + e.images.length, 0) === 3 ? entries : undefined
+    }
+    let entries = await ready()
+    for (let tries = 0; tries < 200 && entries === undefined; tries += 1) {
+      await new Promise((resolve) => setTimeout(resolve, 50))
+      entries = await ready()
+    }
+    assert.ok(entries !== undefined, 'the three pictures were kept')
+    assert.deepEqual(
+      entries.map((e) => [e.kind, e.content, e.images.length]),
+      [
+        ['prompt', 'Look at the page.', 0],
+        // The picture before it.
+        ['response', 'I see a form.', 1],
+        // The one after the last answer, which no answer follows.
+        ['response', 'Done.', 1],
+        // A turn without words: its picture goes with its prompt.
+        ['prompt', 'Once more, quietly.', 1],
+      ],
+    )
+    const [first, , done, quietly] = entries
+    assert.ok(first !== undefined && done !== undefined && quietly !== undefined)
+    const [shrunk] = done.images
+    const [kept] = quietly.images
+    assert.ok(shrunk !== undefined && kept !== undefined)
+    assert.deepEqual(kept, {
+      id: kept.id,
+      mimeType: 'image/png',
+      bytes: small.length,
+      width: 40,
+      height: 30,
+      originalMimeType: 'image/png',
+      originalBytes: small.length,
+    })
+    assert.equal(shrunk.mimeType, 'image/webp')
+    assert.equal(shrunk.originalMimeType, 'image/png')
+    assert.equal(shrunk.originalBytes, large.length)
+    assert.ok(shrunk.bytes < large.length)
+    assert.deepEqual([shrunk.width, shrunk.height], [2560, 1024])
+
+    const picture = await get(app, `/api/journal/images/${String(kept.id)}`)
+    assert.equal(picture.statusCode, 200)
+    assert.equal(picture.headers['content-type'], 'image/png')
+    assert.deepEqual(picture.rawPayload, small)
+    const webp = await get(app, `/api/journal/images/${String(shrunk.id)}`)
+    assert.equal(webp.headers['content-type'], 'image/webp')
+    assert.equal(webp.rawPayload.length, shrunk.bytes)
+    const one = (await get(app, `/api/journal/entries/${String(first.id)}`)).json()
+    assert.equal(one.responses[1].images[0].id, shrunk.id)
+    const missing = await get(app, '/api/journal/images/999999999999')
+    assert.equal(missing.statusCode, 404)
+    assert.equal(missing.json().code, 'JOURNAL_NOT_FOUND')
+    assert.equal((await app.inject({ method: 'GET', url: `/api/journal/images/${String(kept.id)}` })).statusCode, 401)
+
+    // A server started again over the same agent keeps nothing twice.
+    await app.close()
+    apps = []
+    const again = await start(fake.socket)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const { rows } = await again.pg.query<{ count: string }>('select count(*) from journal.images where session = $1', [
+      id,
+    ])
+    assert.equal(rows[0]?.count, '3')
+    await again.pg.query("delete from journal.entries where meta->>'session' = $1", [id])
+  },
+)
+
+test('a picture over the limit is made smaller; one sharp cannot read is kept as it came', async () => {
+  const small = await sharp({ create: { width: 8, height: 8, channels: 4, background: '#ff000080' } })
+    .png()
+    .toBuffer()
+  assert.deepEqual(await shrink('image/png', small), { mimeType: 'image/png', data: small, width: 8, height: 8 })
+  const junk = crypto.randomBytes(LIMIT + 1)
+  const kept = await shrink('image/png', junk)
+  assert.equal(kept.data, junk)
+  assert.equal(kept.mimeType, 'image/png')
+  assert.deepEqual([kept.width, kept.height], [null, null])
+  assert.ok(kept.failed instanceof Error)
+  const wide = await sharp({
+    create: {
+      width: 6000,
+      height: 600,
+      channels: 3,
+      background: '#ffffff',
+      noise: { type: 'gaussian', mean: 128, sigma: 60 },
+    },
+  })
+    .png()
+    .toBuffer()
+  const made = await shrink('image/png', wide)
+  assert.equal(made.mimeType, 'image/webp')
+  assert.deepEqual([made.width, made.height], [2560, 256])
+  assert.ok(made.data.length <= LIMIT)
+  assert.equal(made.failed, undefined)
+})

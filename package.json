@@ -1,8 +1,8 @@
 {
   "name": "argus-journal",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "private": true,
-  "description": "A journal of prompts sent to AI agents and their answers, kept in Postgres: every terminal.send, every ACP agent's conversation, and what clients post.",
+  "description": "A journal of prompts sent to AI agents and their answers, kept in Postgres: every terminal.send, every ACP agent's conversation with its tool calls' pictures, and what clients post.",
   "repository": {
     "type": "git",
     "url": "https://github.com/hundredeyed/argus-journal"
@@ -15,13 +15,16 @@
     "fmt": "../../node_modules/.bin/oxfmt -c ../../.oxfmtrc.json .",
     "verify": "npm run fmt -- --check && npm run lint && npm run check"
   },
+  "dependencies": {
+    "sharp": "^0.35.5"
+  },
   "argus": {
     "name": "journal",
     "core": "^0.2.0",
-    "updated": "2026-11-25",
+    "updated": "2026-11-27",
     "needs": {
       "modules": {
-        "terminals": "^0.2.0"
+        "terminals": "^0.2.1"
       },
       "stores": [
         "postgres"
