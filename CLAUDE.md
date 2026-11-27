@@ -1,0 +1,13 @@
+# CLAUDE.md
+
+This file provides guidance to Claude Code (claude.ai/code) when working with code in this repository.
+
+This is the `journal` module of Argus, in a repository of its own. It is developed inside the Argus core
+(`hundredeyed/argus`), as `modules/journal/` there, and follows the core's CLAUDE.md: its language rules, code
+style, Fastify conventions and the module contract (`docs/module-contract.md` there). The core's tools check it:
+`npm run verify` and `npm test` here (see README.md). `MODULE.md` is written with the core's `argus-module-docs`
+skill. A release is a tag `v<version>` matching `package.json`.
+
+## Notes
+
+- `journal` records prompts sent to AI agents and their answers in `journal.entries` (Postgres). It needs `terminals` and records every `terminal.send` through its `onCall()` listener (run before the send answers; the terminal's `agent`/`project` labels from `terminal.get`); answers come only from clients (`POST /responses`), never from the screen. Sizes are counted by Postgres (`octet_length`, `char_length`). Its tests (`test/journal.test.ts`) run against the Docker Postgres, which the operator's own server may share, so they never drop the schema: each works in a project of its own.
