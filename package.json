@@ -1,8 +1,8 @@
 {
   "name": "argus-journal",
-  "version": "0.2.0",
+  "version": "0.2.1",
   "private": true,
-  "description": "A journal of prompts sent to AI agents and their answers, kept in Postgres: every terminal.send, every ACP agent's conversation with its tool calls' pictures, and what clients post.",
+  "description": "A journal of prompts sent to AI agents and their answers, kept in Postgres: every terminal.send, every ACP agent's conversation with its pictures, and what clients post.",
   "repository": {
     "type": "git",
     "url": "https://github.com/hundredeyed/argus-journal"
@@ -24,7 +24,7 @@
     "updated": "2026-11-27",
     "needs": {
       "modules": {
-        "terminals": "^0.2.1"
+        "terminals": "^0.2.2"
       },
       "stores": [
         "postgres"

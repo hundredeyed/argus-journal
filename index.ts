@@ -1,7 +1,7 @@
 // The journal: prompts sent to AI agents and the answers they gave, kept in Postgres. A client records each prompt as
 // it sends it and each answer as it gets it; the journal keeps when, how big, what, and who for which project, and
-// gives them back, filtered and newest first. The pictures an ACP agent's tool calls gave (screenshots) are kept with
-// the answer that follows them.
+// gives them back, filtered and newest first. The pictures of an ACP agent's conversation are kept too: those sent with
+// a prompt with the prompt, those its tool calls gave (screenshots) with the answer that follows them.
 import { Type, type Static } from '@fastify/type-provider-typebox'
 import type { ArgusModule } from 'argus'
 
@@ -83,9 +83,9 @@ const ImageInfo = Type.Object(
     bytes: Type.Integer({ description: 'Its size as stored.' }),
     width: Type.Union([Type.Integer(), Type.Null()], { description: 'In pixels; null when it could not be read.' }),
     height: Type.Union([Type.Integer(), Type.Null()]),
-    originalMimeType: Type.String({ description: 'Its type as the agent gave it.' }),
+    originalMimeType: Type.String({ description: 'Its type as it was sent or given.' }),
     originalBytes: Type.Integer({
-      description: `Its size as the agent gave it; larger than bytes when it was made smaller (it was over ${String(LIMIT)} bytes).`,
+      description: `Its size as it was sent or given; larger than bytes when it was made smaller (it was over ${String(LIMIT)} bytes).`,
     }),
   },
   { examples: [imageExample] },
@@ -108,7 +108,8 @@ const Entry = Type.Object(
     replyTo: Type.Union([Type.Integer(), Type.Null()], { description: 'For a response: the prompt it answers.' }),
     meta: Type.Record(Type.String(), Type.Unknown()),
     images: Type.Array(ImageInfo, {
-      description: "The pictures kept with it (an ACP agent's screenshots), in the order they came.",
+      description:
+        "The pictures kept with it (sent with an ACP agent's prompt, or its screenshots), in the order they came.",
     }),
   },
   { examples: [{ ...entryExample, images: [imageExample] }] },
@@ -444,8 +445,9 @@ const journal: ArgusModule<JournalApi> = async (app) => {
   // The conversations of the ACP agents (the terminals module's agent.*): each turn that ended is recorded, its prompt
   // (and the prompts sent into it while it ran) and the agent's own answers, each answer replying to the prompt before
   // it. meta holds the session (the agent's id) and the entry's index in its conversation, which is what keeps an
-  // entry from being recorded twice; tool calls and subagents' words are not journal entries. Conversations that were
-  // there before the journal saw them (an agent found again after a restart) are recorded when it first looks.
+  // entry from being recorded twice; tool calls and subagents' words are not journal entries, but the pictures of
+  // prompts and tool calls are kept (journal.images). Conversations that were there before the journal saw them (an
+  // agent found again after a restart) are recorded when it first looks.
   const recordAgent = async (id: string) => {
     let got: Awaited<ReturnType<typeof terminals.agents.get>>
     try {
@@ -496,6 +498,9 @@ const journal: ArgusModule<JournalApi> = async (app) => {
         const attached = (entry.images?.length ?? 0) + (entry.files?.length ?? 0)
         const content = entry.text === '' ? `[${String(attached)} attached]` : entry.text
         prompt = had ?? (await insert('prompt', { content, ...labels, meta: meta(index) })).id
+        // The pictures sent with the prompt go with it.
+        for (const n of (entry.images ?? []).keys())
+          if (!kept.has(`${String(index)}/${String(n)}`)) await storeImage(id, prompt, index, n)
       } else if (entry.kind === 'agent' && entry.parent === undefined && entry.text !== '') {
         answer =
           had ?? (await insert('response', { content: entry.text, replyTo: prompt, ...labels, meta: meta(index) })).id
@@ -511,14 +516,14 @@ const journal: ArgusModule<JournalApi> = async (app) => {
     await keep(answer ?? prompt)
   }
 
-  // One picture of a tool call, from terminals, made smaller when it is large, kept with the entry entryId. One that
-  // terminals no longer has is skipped.
+  // One picture of a prompt or of a tool call, from terminals, made smaller when it is large, kept with the entry
+  // entryId. One that terminals no longer has is skipped.
   const storeImage = async (session: string, entryId: number, index: number, n: number) => {
     let given: { mimeType: string; data: string }
     try {
       given = await terminals.agents.image(session, index, n)
     } catch (err) {
-      app.log.warn({ err, agent: session, index, image: n }, 'a picture of a tool call could not be had')
+      app.log.warn({ err, agent: session, index, image: n }, 'a picture of a conversation could not be had')
       return
     }
     const original = Buffer.from(given.data, 'base64')

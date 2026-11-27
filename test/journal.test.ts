@@ -230,6 +230,8 @@ const lines = (messages: object[]) => messages.map((m) => `${JSON.stringify(m)}\
 // A turn's calls are tool calls that give pictures (base64), each after the answer of index `after` (-1: before them).
 interface Turn {
   prompt: string
+  // Pictures sent with the prompt (base64 PNGs).
+  pictures?: string[]
   answers: string[]
   open?: boolean
   calls?: { after: number; pictures: string[] }[]
@@ -250,7 +252,13 @@ function finishedAgent(fake: FakeHc, id: string, turns: Turn[]): void {
       jsonrpc: '2.0',
       id: request,
       method: 'session/prompt',
-      params: { sessionId: 's1', prompt: [{ type: 'text', text: turn.prompt }] },
+      params: {
+        sessionId: 's1',
+        prompt: [
+          ...(turn.pictures ?? []).map((data) => ({ type: 'image', mimeType: 'image/png', data })),
+          { type: 'text', text: turn.prompt },
+        ],
+      },
     })
     const calls = (after: number) => {
       for (const [c, call] of (turn.calls ?? []).filter((one) => one.after === after).entries()) {
@@ -384,7 +392,7 @@ const sessionEntries = async (app: FastifyInstance, id: string) =>
   }[]
 
 test(
-  "journal keeps the pictures of an ACP agent's tool calls with the answer after them, a large one made smaller",
+  "journal keeps an ACP agent's pictures: a prompt's with it, a tool call's with the answer after it, a large one smaller",
   needStores,
   async () => {
     fs.mkdirSync(TMP, { recursive: true })
@@ -407,6 +415,10 @@ test(
       .png()
       .toBuffer()
     assert.ok(large.length > LIMIT)
+    // A picture a person sent with a prompt.
+    const sent = await sharp({ create: { width: 20, height: 10, channels: 3, background: '#cc3333' } })
+      .png()
+      .toBuffer()
     finishedAgent(fake, id, [
       {
         prompt: 'Look at the page.',
@@ -416,19 +428,24 @@ test(
           { after: 1, pictures: [large.toString('base64')] },
         ],
       },
-      { prompt: 'Once more, quietly.', answers: [], calls: [{ after: -1, pictures: [small.toString('base64')] }] },
+      {
+        prompt: 'Once more, quietly.',
+        pictures: [sent.toString('base64')],
+        answers: [],
+        calls: [{ after: -1, pictures: [small.toString('base64')] }],
+      },
     ])
     const app = await start(fake.socket)
     const ready = async () => {
       const entries = await sessionEntries(app, id)
-      return entries.reduce((sum, e) => sum + e.images.length, 0) === 3 ? entries : undefined
+      return entries.reduce((sum, e) => sum + e.images.length, 0) === 4 ? entries : undefined
     }
     let entries = await ready()
     for (let tries = 0; tries < 200 && entries === undefined; tries += 1) {
       await new Promise((resolve) => setTimeout(resolve, 50))
       entries = await ready()
     }
-    assert.ok(entries !== undefined, 'the three pictures were kept')
+    assert.ok(entries !== undefined, 'the four pictures were kept')
     assert.deepEqual(
       entries.map((e) => [e.kind, e.content, e.images.length]),
       [
@@ -437,15 +454,19 @@ test(
         ['response', 'I see a form.', 1],
         // The one after the last answer, which no answer follows.
         ['response', 'Done.', 1],
-        // A turn without words: its picture goes with its prompt.
-        ['prompt', 'Once more, quietly.', 1],
+        // The picture sent with the prompt, then, in a turn without words, the tool call's.
+        ['prompt', 'Once more, quietly.', 2],
       ],
     )
     const [first, , done, quietly] = entries
     assert.ok(first !== undefined && done !== undefined && quietly !== undefined)
     const [shrunk] = done.images
-    const [kept] = quietly.images
-    assert.ok(shrunk !== undefined && kept !== undefined)
+    const [attached, kept] = quietly.images
+    assert.ok(shrunk !== undefined && attached !== undefined && kept !== undefined)
+    assert.deepEqual(
+      [attached.mimeType, attached.bytes, attached.width, attached.height],
+      ['image/png', sent.length, 20, 10],
+    )
     assert.deepEqual(kept, {
       id: kept.id,
       mimeType: 'image/png',
@@ -483,7 +504,7 @@ test(
     const { rows } = await again.pg.query<{ count: string }>('select count(*) from journal.images where session = $1', [
       id,
     ])
-    assert.equal(rows[0]?.count, '3')
+    assert.equal(rows[0]?.count, '4')
     await again.pg.query("delete from journal.entries where meta->>'session' = $1", [id])
   },
 )

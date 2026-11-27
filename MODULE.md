@@ -4,8 +4,8 @@
 `terminals` module (`terminal.send`) is recorded on its own; a client can also post prompts, and posts each answer as
 it gets it. The journal stores the text with when it happened, its size, the agent, the
 project, the terminal and any other metadata, and gives the entries back newest first, filtered, a page at a time.
-The pictures an ACP agent's tool calls gave (the screenshots it took or read) are kept with its answers, a large one
-made smaller.
+The pictures of an ACP agent's conversation are kept too, a large one made smaller: those sent with a prompt, and those
+its tool calls gave (the screenshots it took or read).
 
 ## Problem
 
@@ -41,19 +41,20 @@ to another agent through herdr-core directly. It does not read answers off the s
   its folder, `terminal` its terminal, and `meta` is `{ "via": "agent", "session": <the agent's id>, "index": <the
   entry's index in the conversation>, "kind": "claude", "cwd": ..., "on": <its machine, when not here> }`. Tool calls
   and subagents' words are not recorded, but their pictures are (see **Picture**); a prompt of pictures alone is
-  recorded as `[2 attached]`, and the pictures a person attached to a prompt are not kept. A turn still on is
+  recorded as `[2 attached]`, and its pictures are kept with it. Files sent with a prompt are not kept. A turn still on is
   recorded when it ends. Conversations already there when the journal starts (agents herdr-core kept) are recorded
   then; `session` and `index` keep an entry from being recorded twice.
-- **Picture**: a picture a tool call of a recorded conversation gave (a screenshot the agent took or read, a subagent's
-  too), fetched from `terminals` (`agents.image`) when the turn is recorded. It is kept with the agent's answer that
-  follows the tool call in the same turn; when no answer follows, with the last answer before it; when the agent did
-  not answer in words, with the turn's prompt. An entry's `images` describe its pictures, each
+- **Picture**: a picture of a recorded conversation, fetched from `terminals` (`agents.image`) when the turn is
+  recorded. One sent with a prompt is kept with the prompt. One a tool call gave (a screenshot the agent took or read,
+  a subagent's too) is kept with the agent's answer that follows the tool call in the same turn; when no answer
+  follows, with the last answer before it; when the agent did not answer in words, with the turn's prompt, after the
+  prompt's own. An entry's `images` describe its pictures, each
   `{ id, mimeType, bytes, width, height, originalMimeType, originalBytes }`; `GET /api/journal/images/<id>` gives one.
   A picture of at most 1 MiB (1,048,576 bytes) is kept as it came. A larger one is scaled down to at most 2560 pixels
   on its longest side and stored as WebP at quality 85, else 70, else 55, the first that fits in 1 MiB (the last one
   when none does); `originalMimeType` and `originalBytes` say what it was. This loses detail: fine text in a large
   screenshot may blur. A picture that cannot be read, or that would not get smaller, is kept as it came. Pictures are
-  kept once: the session, the tool call's index and the picture's place in it name each one.
+  kept once: the session, the index of the prompt's or tool call's entry and the picture's place in it name each one.
 - **Session**: one recorded conversation, named by the agent's id. `GET /api/journal/sessions` lists them, the latest
   first, each `{ session, agent, project, kind, cwd, startedAt, updatedAt, prompts, entries, first }` (`first`: the
   start of its first prompt), filtered by `query` (words in any entry or in the agent's name, any case) and
@@ -340,7 +341,7 @@ restart.
 - `GET /api/journal/entries/:id` with no such entry, `GET /api/journal/images/:id` with no such picture: 404
   `JOURNAL_NOT_FOUND`.
 - A picture `terminals` no longer has (its agent was forgotten before the turn was recorded) is skipped and logged as
-  `a picture of a tool call could not be had`. One `sharp` cannot read is kept as it came and logged as `a picture is
+  `a picture of a conversation could not be had`. One `sharp` cannot read is kept as it came and logged as `a picture is
   kept as it came, not smaller`. A picture that could not be stored (Postgres lost) stops the recording of that turn,
   logged as `an agent's conversation could not be recorded`; the next turn's recording tries it again.
 - Making a large picture smaller takes some CPU time (libvips, off the main thread) while the turn is recorded; the
@@ -354,8 +355,8 @@ The module reaches its own schema in Postgres, and herdr-core only through `term
 and answer ever recorded, and add entries with any `at`, `agent` or `project`: the journal trusts what it is told.
 Prompts often carry secrets pasted into them; they are stored as sent, unencrypted, so the database deserves the same
 care as the prompts. The same holds for the pictures: a screenshot shows whatever was on the screen. `sharp` (libvips,
-native code) decodes a picture over 1 MiB; the pictures come from agents' tool calls, not from callers of the
-journal's routes.
+native code) decodes a picture over 1 MiB; the pictures come from agents' conversations (a prompt's
+pictures from whoever sent it through `terminals`), not from callers of the journal's routes.
 
 ## Not for
 
