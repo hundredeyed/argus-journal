@@ -11,7 +11,7 @@ import sharp from 'sharp'
 
 import type { Config } from '../../../src/config.ts'
 import { buildServer } from '../../../src/server.ts'
-import { TOKEN, auth, get, needStores, status, testConfig, withStores } from '../../../test/helpers.ts'
+import { auth, get, needStores, onlyModules, status, testConfig, TOKEN, withStores } from '../../../test/helpers.ts'
 import { fakeHc } from '../../terminals/test/fake-hc.ts'
 import type { FakeHc } from '../../terminals/test/fake-hc.ts'
 import { LIMIT, shrink } from '../pictures.ts'
@@ -30,8 +30,10 @@ const TMP = path.join(import.meta.dirname, '.tmp')
 
 // The repository's modules with Postgres; terminals reaches the given socket, else none (it runs without herdr-core).
 async function start(socket?: string): Promise<FastifyInstance> {
-  const modules: Config['modules'] =
-    socket === undefined ? {} : { terminals: { enabled: true, settings: { socket, reconnectMs: 100 } } }
+  const modules: Config['modules'] = onlyModules(path.join(import.meta.dirname, '..', '..'), {
+    journal: {},
+    terminals: socket === undefined ? {} : { socket, reconnectMs: 100 },
+  })
   const app = await buildServer({
     config: testConfig({
       modulesDir: path.join(import.meta.dirname, '..', '..'),
