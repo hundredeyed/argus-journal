@@ -264,10 +264,23 @@ function finishedAgent(fake: FakeHc, id: string, turns: Turn[]): void {
     })
     const calls = (after: number) => {
       for (const [c, call] of (turn.calls ?? []).filter((one) => one.after === after).entries()) {
-        const content = call.pictures.map((data) => ({
-          type: 'content',
-          content: { type: 'image', mimeType: 'image/png', data },
-        }))
+        // As terminals' out.jsonl filter leaves a picture: in a file of its own, the block naming it.
+        const content = call.pictures.map((data) => {
+          const bytes = Buffer.from(data, 'base64')
+          const file = path.join(dir, 'pictures', `${crypto.createHash('sha256').update(bytes).digest('hex')}.png`)
+          fs.mkdirSync(path.dirname(file), { recursive: true })
+          fs.writeFileSync(file, bytes)
+          return {
+            type: 'content',
+            content: {
+              type: 'image',
+              mimeType: 'image/png',
+              data: '',
+              uri: `file://${file}`,
+              _meta: { argus: { bytes: bytes.length } },
+            },
+          }
+        })
         const update = {
           sessionUpdate: 'tool_call',
           toolCallId: `shot${String(n)}${String(after)}${String(c)}`,
@@ -404,11 +417,12 @@ test(
     const small = await sharp({ create: { width: 40, height: 30, channels: 3, background: '#3366cc' } })
       .png()
       .toBuffer()
-    // Noise does not compress: a PNG of several megabytes, as a Retina screenshot is.
+    // Noise does not compress: a PNG of several megabytes, as a Retina screenshot is (and under the 8 MB that
+    // herdr-core's machine.exec gives of a file, past which terminals cannot read a picture).
     const large = await sharp({
       create: {
         width: 3000,
-        height: 1200,
+        height: 600,
         channels: 3,
         background: '#808080',
         noise: { type: 'gaussian', mean: 128, sigma: 40 },
@@ -417,6 +431,7 @@ test(
       .png()
       .toBuffer()
     assert.ok(large.length > LIMIT)
+    assert.ok(large.length < 8 * 1024 * 1024)
     // A picture a person sent with a prompt.
     const sent = await sharp({ create: { width: 20, height: 10, channels: 3, background: '#cc3333' } })
       .png()
@@ -482,7 +497,7 @@ test(
     assert.equal(shrunk.originalMimeType, 'image/png')
     assert.equal(shrunk.originalBytes, large.length)
     assert.ok(shrunk.bytes < large.length)
-    assert.deepEqual([shrunk.width, shrunk.height], [2560, 1024])
+    assert.deepEqual([shrunk.width, shrunk.height], [2560, 512])
 
     const picture = await get(app, `/api/journal/images/${String(kept.id)}`)
     assert.equal(picture.statusCode, 200)
