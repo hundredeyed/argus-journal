@@ -65,7 +65,10 @@ off a terminal's screen: for an agent in a terminal, the client posts them.
   start of its first prompt), filtered by `query` (the text, as one phrase, in any case, in any entry or in the agent's
   name) and `project`; `GET /api/journal/entries?session=<id>` gives its entries. A session stays after its agent is
   forgotten (`agent.rm`).
-- An entry never changes once added, and nothing deletes it: there is no edit and no delete endpoint.
+- An entry never changes once added, and no endpoint edits or deletes one. One thing does delete: a module that
+  starts agents for a task of the server's own (the memory's dreaming agent) tells the journal to **ignore** such an
+  agent (`ignore()`, 0.2.3). Nothing of its conversation is recorded from then on, what was recorded of it is
+  deleted, and it is not among the sessions: the journal is the history of what people asked of agents.
 - **Prompt and responses**: a response names its prompt with `replyTo`. A prompt may have any number of responses; a
   response cannot answer another response.
 - **Page**: `GET /api/journal/entries` answers `{ entries, next }`, newest first. `next` is the `before` to pass for
@@ -297,7 +300,15 @@ image(id: number): Promise<{ mimeType: string; data: Buffer } | null>
 A picture kept with an entry, its bytes as stored, as `GET /api/journal/images/:id` gives it; `null` when there is
 none of that id.
 
-Every `Entry` these give has its `images`. All six use Postgres.
+```ts
+ignore(session: string): Promise<void>
+```
+
+Stops keeping the conversation of an ACP agent (its id, as `agent.start` answered it): the entries recorded of it
+(`meta.via` `agent`) and their pictures are deleted, and none is recorded again, by this server or one started
+later. It waits for a recording of that agent that runs. Calling it again does nothing. There is no way back.
+
+Every `Entry` these give has its `images`. All seven use Postgres.
 
 The module also uses `terminals`: its `onCall()`, for the sends it records, with `call('terminal.get')` for the
 terminal's address and labels; and `agents.subscribe()`, `agents.found()`, `agents.list()`, `agents.get()` and
@@ -318,6 +329,7 @@ at once do not race):
 
 - `journal.entries`: `id` (bigserial), `kind`, `at`, `created_at`, `size_bytes`, `size_chars`, `content`, `agent`,
   `project`, `terminal`, `reply_to` (references `journal.entries (id)`), `meta` (jsonb).
+- `journal.ignored`: `session`, `at`: the agents whose conversations are not kept.
 - `journal.images`: `id` (bigserial), `entry_id` (references `journal.entries (id)`, on delete cascade), `session`,
   `entry_index` and `n` (where the picture came from; unique together), `created_at`, `mime_type`, `size_bytes`,
   `width`, `height`, `original_mime_type`, `original_bytes`, `data` (bytea).

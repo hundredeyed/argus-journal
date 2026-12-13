@@ -386,6 +386,16 @@ test(
     const after = (await get(again, `/api/journal/entries?session=${id}&limit=50`)).json().entries
     assert.equal(after.length, 5)
     await again.pg.query("delete from journal.entries where meta->>'session' = $1", [id])
+
+    // An agent told to be ignored (a module's own, started for a task) is not recorded again.
+    await again.pg.query('insert into journal.ignored (session) values ($1)', [id])
+    await again.close()
+    apps = []
+    const third = await start(fake.socket)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    const none2 = (await get(third, `/api/journal/entries?session=${id}&limit=50`)).json().entries
+    await third.pg.query('delete from journal.ignored where session = $1', [id])
+    assert.equal(none2.length, 0)
   },
 )
 

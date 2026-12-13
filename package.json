@@ -1,6 +1,6 @@
 {
   "name": "argus-journal",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "private": true,
   "description": "A journal of prompts sent to AI agents and their answers, kept in Postgres: every terminal.send, every ACP agent's conversation with its pictures, and what clients post.",
   "repository": {

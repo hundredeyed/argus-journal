@@ -227,6 +227,9 @@ export interface JournalApi {
   get(id: number): Promise<(Entry & { responses?: Entry[] }) | null>
   // A picture kept with an entry, as stored; null when there is none of that id.
   image(id: number): Promise<{ mimeType: string; data: Buffer } | null>
+  // Stops keeping an ACP agent's conversation (by the agent's id), and deletes what was kept of it: for the agents a
+  // module starts for a task of the server's own, which nobody talks to.
+  ignore(session: string): Promise<void>
 }
 
 declare module 'argus' {
@@ -360,7 +363,15 @@ const journal: ArgusModule<JournalApi> = async (app) => {
       unique (session, entry_index, n)
     )`)
     await client.query('create index if not exists images_entry on journal.images (entry_id, id)')
+    // The agents whose conversations are not kept (0.2.3): those the server started itself for a task of its own.
+    await client.query(`create table if not exists journal.ignored (
+      session text primary key,
+      at timestamptz not null default now()
+    )`)
   })
+  const ignored = new Set(
+    (await app.pg.query<{ session: string }>('select session from journal.ignored')).rows.map((row) => row.session),
+  )
 
   // The entries with their pictures (not the pictures' bytes).
   const withImages = async (rows: Row[]): Promise<Entry[]> => {
@@ -454,6 +465,7 @@ const journal: ArgusModule<JournalApi> = async (app) => {
   // prompts and tool calls are kept (journal.images). Conversations that were there before the journal saw them (an
   // agent found again after a restart) are recorded when it first looks.
   const recordAgent = async (id: string) => {
+    if (ignored.has(id)) return
     let got: Awaited<ReturnType<typeof terminals.agents.get>>
     try {
       got = await terminals.agents.get(id)
@@ -568,6 +580,15 @@ const journal: ArgusModule<JournalApi> = async (app) => {
         app.log.warn({ err, agent: id }, "an agent's conversation could not be recorded")
       })
     recording.set(id, next)
+  }
+  // An agent whose conversation is not to be kept: nothing more of it is recorded, and what was is deleted (its
+  // pictures with it). After any recording of it that runs, so that none adds an entry behind the delete.
+  const ignore = async (id: string): Promise<void> => {
+    if (ignored.has(id)) return
+    ignored.add(id)
+    await recording.get(id)
+    await app.pg.query('insert into journal.ignored (session) values ($1) on conflict do nothing', [id])
+    await app.pg.query("delete from journal.entries where meta->>'session' = $1 and meta->>'via' = 'agent'", [id])
   }
   const seen = new Set<string>()
   const stopAgents = terminals.agents.subscribe((event) => {
@@ -820,6 +841,7 @@ const journal: ArgusModule<JournalApi> = async (app) => {
     sessions,
     get,
     image,
+    ignore,
   }
 }
 
