@@ -399,12 +399,70 @@ test(
   },
 )
 
+test(
+  'rows recorded under the index of another entry (a conversation whose order changed) do not stop the recording',
+  needStores,
+  async () => {
+    fs.mkdirSync(TMP, { recursive: true })
+    const fake = await fakeHc(path.join(fs.mkdtempSync(path.join(TMP, 'hc-')), 'hc.sock'))
+    fakes.push(fake)
+    const id = `a${crypto.randomUUID().slice(0, 8)}`
+    // The entries: 0 the prompt, 1 the answer, 2 the turn's end, 3 the prompt, 4 the answer, 5 the turn's end.
+    finishedAgent(fake, id, [
+      { prompt: 'First question', answers: ['First answer'] },
+      { prompt: 'Second question', answers: ['Second answer'] },
+    ])
+    const app = await start(fake.socket)
+    const recorded = async (of: FastifyInstance, count: number) => {
+      let entries = await sessionEntries(of, id)
+      for (let tries = 0; tries < 100 && entries.length < count; tries += 1) {
+        await new Promise((resolve) => setTimeout(resolve, 50))
+        entries = await sessionEntries(of, id)
+      }
+      return entries
+    }
+    assert.equal((await recorded(app, 4)).length, 4)
+    // As terminals before 0.2.25 left it after a restart: the first answer's row stands under the index the second
+    // prompt has now, and the second turn is not recorded yet.
+    await app.pg.query(
+      `update journal.entries set meta = jsonb_set(meta, '{index}', '3')
+       where meta->>'session' = $1 and (meta->>'index')::int = 1`,
+      [id],
+    )
+    await app.pg.query("delete from journal.entries where meta->>'session' = $1 and (meta->>'index')::int = 4", [id])
+    await app.pg.query(
+      "delete from journal.entries where meta->>'session' = $1 and kind = 'prompt' and (meta->>'index')::int = 3",
+      [id],
+    )
+    await app.close()
+    apps = []
+
+    // The journal that starts next records what is missing: the second prompt, and its answer as a reply to it (it
+    // was refused as a reply to the first answer's row, and nothing after it was recorded).
+    const again = await start(fake.socket)
+    const entries = await recorded(again, 5)
+    const second = entries.find((e) => e.kind === 'prompt' && e.content === 'Second question')
+    const answer = entries.find((e) => e.kind === 'response' && e.content === 'Second answer')
+    assert.ok(second !== undefined, 'the second prompt is recorded')
+    assert.ok(answer !== undefined, 'its answer is recorded')
+    assert.equal(answer.replyTo, second.id)
+    // Looked at again, nothing is recorded twice.
+    await again.close()
+    apps = []
+    const third = await start(fake.socket)
+    await new Promise((resolve) => setTimeout(resolve, 500))
+    assert.equal((await sessionEntries(third, id)).length, entries.length)
+    await third.pg.query("delete from journal.entries where meta->>'session' = $1", [id])
+  },
+)
+
 // The entries of a session as the journal gives them, oldest first.
 const sessionEntries = async (app: FastifyInstance, id: string) =>
   (await get(app, `/api/journal/entries?session=${id}&limit=50`)).json().entries.toReversed() as {
     id: number
     kind: string
     content: string
+    replyTo: number | null
     images: {
       id: number
       mimeType: string

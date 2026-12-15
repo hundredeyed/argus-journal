@@ -475,11 +475,22 @@ const journal: ArgusModule<JournalApi> = async (app) => {
     const { agent, entries } = got
     const ended = entries.findLastIndex((entry) => entry.kind === 'turn')
     if (ended === -1) return
-    const { rows } = await app.pg.query<{ id: string; index: string }>(
-      "select id, meta->>'index' as index from journal.entries where meta->>'session' = $1 and meta->>'via' = 'agent'",
+    const { rows } = await app.pg.query<{ id: string; index: string; kind: Row['kind'] }>(
+      "select id, kind, meta->>'index' as index from journal.entries where meta->>'session' = $1 and meta->>'via' = 'agent' order by id",
       [id],
     )
-    const recorded = new Map(rows.map((row) => [Number(row.index), Number(row.id)]))
+    // What is recorded already, by the entry's index, prompts and responses apart. An entry counts as recorded only
+    // by a row of its own kind: the index is where the entry stood when it was recorded, and terminals before 0.2.25
+    // gave a conversation another order after a restart than before it (a prompt put before what the agent wrote
+    // between turns). A response's row found under a prompt's index was then taken for that prompt, the answers after
+    // it were refused (`is a response, not a prompt`), and nothing more of the agent was recorded (seen on the
+    // operator's work server on 2026-12-15, three days of one agent). The first row of an index is the one kept to.
+    const prompts = new Map<number, number>()
+    const responses = new Map<number, number>()
+    for (const row of rows) {
+      const known = row.kind === 'prompt' ? prompts : responses
+      if (!known.has(Number(row.index))) known.set(Number(row.index), Number(row.id))
+    }
     const labels = {
       agent: agent.name,
       project: agent.cwd.split('/').findLast((part) => part !== ''),
@@ -508,7 +519,7 @@ const journal: ArgusModule<JournalApi> = async (app) => {
       waiting = []
     }
     for (const [index, entry] of entries.slice(0, ended).entries()) {
-      const had = recorded.get(index)
+      const had = entry.kind === 'user' ? prompts.get(index) : responses.get(index)
       if (entry.kind === 'user') {
         await keep(answer ?? prompt)
         answer = undefined
